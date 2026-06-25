@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell([System.IO.Directory]::GetFileSystemEntries\\(\"C:\\\\Users\\\\elad.golan\\\\Desktop\\\\TCLA 2.0\"\\) | Measure-Object)",
+      "PowerShell([System.IO.Directory]::GetFileSystemEntries\\(\"C:\\\\Users\\\\elad.golan\\\\Desktop\\\\TCLA 2.0\"\\))",
+      "Bash(npm run *)",
+      "Bash(npx tsc *)",
+      "Bash(npx prisma *)",
+      "Bash(npm install *)",
+      "Bash(timeout 8 npx ts-node src/index.ts)",
+      "Bash(timeout 6 npx ts-node src/index.ts)",
+      "Bash(node_modules/.bin/prisma migrate *)",
+      "Bash(node_modules/.bin/prisma db *)",
+      "Bash(node_modules/.bin/tsc --noEmit)",
+      "Bash(PRISMA_MIGRATE_SKIP_SEED=true npx prisma migrate dev --name phase6-lead-scoring --skip-seed)",
+      "Bash(npx ts-node *)"
+    ]
+  }
+}

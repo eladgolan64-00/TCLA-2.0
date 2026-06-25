@@ -1,0 +1,38 @@
+{
+  "name": "tcla",
+  "version": "1.0.0",
+  "description": "TCLA cold email automation system - Phase 1",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "db:migrate": "prisma migrate dev",
+    "db:push": "prisma db push",
+    "db:generate": "prisma generate",
+    "db:studio": "prisma studio",
+    "db:reset": "prisma migrate reset --force",
+    "validate": "ts-node --transpile-only tests/validation.ts",
+    "followups:seed": "ts-node --transpile-only src/dev/seed-followup-tests.ts",
+    "followups:evaluate": "curl -s -X POST http://localhost:3000/api/dev/followups/evaluate-now",
+    "followups:cleanup": "curl -s -X DELETE http://localhost:3000/api/dev/followups/seed-scenarios"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.22.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "node-cron": "^3.0.3",
+    "openai": "^6.35.0",
+    "winston": "^3.17.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.5",
+    "@types/node-cron": "^3.0.11",
+    "prisma": "^5.22.0",
+    "ts-node": "^10.9.2",
+    "ts-node-dev": "^2.0.0",
+    "typescript": "^5.7.3"
+  }
+}

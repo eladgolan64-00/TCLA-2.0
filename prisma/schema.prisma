@@ -1,0 +1,471 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Default: SQLite (no server needed for local dev).
+// To switch to PostgreSQL, change provider to "postgresql" and update DATABASE_URL.
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Lead statuses (stored as String for SQLite compatibility)
+//
+// Non-terminal: New, In Sequence
+// Terminal:     Meeting Scheduled, RFP Requested, Closed Won,
+//               Bounce, Do Not Contact, Not Interested
+// ---------------------------------------------------------------------------
+
+model Lead {
+  id                      String    @id @default(cuid())
+  first_name              String
+  last_name               String?
+  email                   String    @unique
+  company                 String
+  role                    String?
+  status                  String    @default("New")
+  email_suppressed        Boolean   @default(false)
+  email_suppressed_reason String?
+  ooo_followup_at         DateTime? // Phase 3: scheduled follow-up after out-of-office reply
+  lead_score              Int       @default(0)        // Phase 6: 0–100 composite score
+  lead_temperature        String    @default("cold")   // Phase 6: cold | warm | hot
+  created_at              DateTime  @default(now())
+  updated_at              DateTime  @updatedAt
+
+  campaign_leads    CampaignLead[]
+  drafts            Draft[]
+  email_events      EmailEvent[]
+  decisions         DecisionLog[]
+  score_events      LeadScoreEvent[]
+  conversations     LeadConversation[]  // Phase 8
+  escalation_emails EscalationEmail[]   // Phase 8
+
+  @@index([status])
+  @@index([lead_temperature])
+  @@index([email_suppressed])
+}
+
+// ---------------------------------------------------------------------------
+// Template — variables field stores a JSON array of expected placeholder names
+// e.g. ["first_name","company","role"]
+// ---------------------------------------------------------------------------
+
+model Template {
+  id         String   @id @default(cuid())
+  name       String
+  subject    String
+  body       String
+  variables  String?  // JSON array stored as text
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  campaign_steps CampaignStep[]
+}
+
+// ---------------------------------------------------------------------------
+// Campaign
+//
+// status: draft | active | paused | archived
+// send_window_start / send_window_end: "HH:MM" in 24-hour format
+// ---------------------------------------------------------------------------
+
+model Campaign {
+  id                 String   @id @default(cuid())
+  name               String
+  status             String   @default("draft")
+  daily_limit        Int
+  send_window_start  String
+  send_window_end    String
+  timezone           String   @default("UTC")
+  notes              String?
+  created_at         DateTime @default(now())
+  updated_at         DateTime @updatedAt
+
+  steps          CampaignStep[]
+  campaign_leads CampaignLead[]
+  drafts         Draft[]
+  email_events   EmailEvent[]
+  conversations  LeadConversation[]  // Phase 8
+}
+
+// ---------------------------------------------------------------------------
+// CampaignStep — ordered steps inside a campaign
+// delay_days: days after previous step before this step is sent
+// ---------------------------------------------------------------------------
+
+model CampaignStep {
+  id          String   @id @default(cuid())
+  campaign_id String
+  step_number Int
+  template_id String
+  delay_days  Int      @default(0)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  campaign Campaign @relation(fields: [campaign_id], references: [id])
+  template Template @relation(fields: [template_id], references: [id])
+  drafts   Draft[]
+
+  @@unique([campaign_id, step_number])
+}
+
+// ---------------------------------------------------------------------------
+// CampaignLead — join table tracking a lead's progress through a campaign
+//
+// status: active | paused | completed | stopped
+// ---------------------------------------------------------------------------
+
+model CampaignLead {
+  id           String   @id @default(cuid())
+  campaign_id  String
+  lead_id      String
+  status       String   @default("active")
+  current_step Int      @default(1)
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+
+  campaign Campaign @relation(fields: [campaign_id], references: [id])
+  lead     Lead     @relation(fields: [lead_id], references: [id])
+
+  @@unique([campaign_id, lead_id])
+}
+
+// ---------------------------------------------------------------------------
+// Draft — a rendered, ready-to-send email for one lead + step
+//
+// draft_type:       campaign | reply | followup
+// status:           pending | approved | sent | failed | cancelled
+// scheduled_at:     when the scheduler should pick it up (null = ASAP)
+// campaign_step_id: null for reply/followup drafts (no campaign step — AI-generated)
+// source_event_id:  reply drafts only — the inbound EmailEvent that triggered this
+// conversation_id:  followup drafts only — the LeadConversation this draft belongs to
+// ---------------------------------------------------------------------------
+
+model Draft {
+  id                  String    @id @default(cuid())
+  lead_id             String
+  campaign_id         String
+  campaign_step_id    String?   // nullable: null for reply/followup drafts
+  draft_type          String    @default("campaign")   // campaign | reply | followup
+  source_event_id     String?   @unique                // idempotency: one reply draft per inbound event
+  conversation_id     String?                          // Phase 8: followup drafts only
+  subject             String
+  body                String
+  status              String    @default("pending")
+  scheduled_at        DateTime?
+  sent_at             DateTime?
+  provider_message_id String?
+  error_message       String?
+  playbook_case_id    String?   // Reply Playbook case used to guide generation (null = no match applied)
+  created_at          DateTime  @default(now())
+  updated_at          DateTime  @updatedAt
+
+  lead             Lead              @relation(fields: [lead_id], references: [id])
+  campaign         Campaign          @relation(fields: [campaign_id], references: [id])
+  campaign_step    CampaignStep?     @relation(fields: [campaign_step_id], references: [id])
+  email_events     EmailEvent[]      @relation("SentEvent")
+  source_event     EmailEvent?       @relation("SourceEvent", fields: [source_event_id], references: [id])
+  decision         DecisionLog?
+  conversation     LeadConversation? @relation("ConversationDrafts", fields: [conversation_id], references: [id])
+  followup_attempt FollowupAttempt?  @relation("AttemptDraft")
+  playbook_case    ReplyPlaybookCase? @relation(fields: [playbook_case_id], references: [id])
+
+  // Prevent duplicate campaign drafts for the same lead + campaign + step.
+  // SQLite treats NULLs as distinct, so reply/followup drafts (campaign_step_id=null) bypass this constraint.
+  @@unique([lead_id, campaign_id, campaign_step_id])
+  @@index([status])
+  @@index([campaign_id, status])
+  @@index([draft_type, status])
+  @@index([conversation_id])
+}
+
+// ---------------------------------------------------------------------------
+// EmailEvent — immutable audit log of all email activity
+//
+// event_type: sent | failed | reply | bounce | out_of_office
+// metadata:   JSON stored as text (arbitrary extra context)
+//
+// Phase 2 inbox fields (nullable — only populated for incoming messages):
+//   lead_id / campaign_id are nullable to support unmatched inbox events
+//   internet_message_id has a unique constraint for deduplication
+//
+// Phase 3 classification fields (nullable — only populated after AI classification):
+//   classification_status: pending | classified | needs_review | failed
+// ---------------------------------------------------------------------------
+
+model EmailEvent {
+  id                   String    @id @default(cuid())
+  lead_id              String?
+  campaign_id          String?
+  draft_id             String?
+  event_type           String
+  provider_message_id  String?
+  metadata             String?   // JSON stored as text
+  created_at           DateTime  @default(now())
+
+  // Phase 2: inbox reading fields
+  subject              String?
+  body_text            String?
+  from_email           String?
+  to_email             String?
+  internet_message_id  String?   @unique
+  conversation_id      String?
+  references_header    String?
+
+  // Phase 3: AI classification fields
+  ai_classification    String?   // interested | clarifying | not_interested | ...
+  ai_confidence        Float?    // 0.0–1.0
+  classification_status String?  // pending | classified | needs_review | failed
+  classification_reason String?  // short explanation from AI
+  classified_at        DateTime? // when classification was last applied
+  interest_level       String?   // low | medium | high — derived from classification + body
+
+  // Phase 7: pipeline processing fields
+  pipeline_status      String?   // pending | processing | processed | failed | skipped
+  pipeline_error       String?   // error message if pipeline failed or was skipped
+  processed_at         DateTime? // when pipeline processing completed successfully
+
+  lead        Lead?     @relation(fields: [lead_id], references: [id])
+  campaign    Campaign? @relation(fields: [campaign_id], references: [id])
+  draft       Draft?    @relation("SentEvent", fields: [draft_id], references: [id])
+  reply_draft Draft?    @relation("SourceEvent")  // Phase 4: generated reply draft for this inbound event
+  decision    DecisionLog?                         // Phase 5: decision engine result for this event
+
+  @@index([created_at])
+  @@index([event_type])
+  @@index([campaign_id])
+  @@index([event_type, campaign_id])
+  @@index([event_type, lead_id])
+  @@index([classification_status])
+  @@index([pipeline_status])
+}
+
+// ---------------------------------------------------------------------------
+// InboxCheckpoint — tracks last successful inbox sync per account
+// ---------------------------------------------------------------------------
+
+model InboxCheckpoint {
+  id              String    @id @default(cuid())
+  account         String    @unique
+  last_fetched_at DateTime?
+  updated_at      DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// DecisionLog — Phase 5: one record per classified inbound event, recording
+// what the decision engine chose to do and why.
+//
+// action:  send_reply | wait | skip | stop
+// tone:    soft | balanced | direct  (null for stop/skip)
+// goal:    build_trust | answer | push_meeting | close  (null for stop/skip)
+// ---------------------------------------------------------------------------
+
+model DecisionLog {
+  id         String   @id @default(cuid())
+  event_id   String   @unique   // one decision per inbound event (idempotency)
+  lead_id    String
+  draft_id   String?  @unique   // null when no draft exists (stop before draft created)
+  action     String             // send_reply | wait | skip | stop
+  tone       String?            // soft | balanced | direct
+  goal       String?            // build_trust | answer | push_meeting | close
+  reason     String
+  created_at DateTime @default(now())
+
+  event EmailEvent @relation(fields: [event_id], references: [id])
+  lead  Lead       @relation(fields: [lead_id], references: [id])
+  draft Draft?     @relation(fields: [draft_id], references: [id])
+}
+
+// ---------------------------------------------------------------------------
+// LeadScoreEvent — Phase 6: audit trail for each delta applied to a lead's score.
+// Deleted and recreated on every recalculation to keep history reproducible.
+//
+// source_event_id: nullable reference to the EmailEvent that triggered this delta
+//   (plain String, no FK — some deltas like "multiple replies" have no single source)
+// ---------------------------------------------------------------------------
+
+model LeadScoreEvent {
+  id              String   @id @default(cuid())
+  lead_id         String
+  delta           Int
+  reason          String
+  source_event_id String?  // EmailEvent.id — no FK constraint (some rows have no source event)
+  created_at      DateTime @default(now())
+
+  lead Lead @relation(fields: [lead_id], references: [id])
+}
+
+// ---------------------------------------------------------------------------
+// Setting — key-value store for runtime-configurable settings.
+// Sensitive values (API keys, secrets) are AES-256-GCM encrypted at rest
+// when SETTINGS_ENCRYPTION_KEY is set in .env.
+// ---------------------------------------------------------------------------
+
+model Setting {
+  id           String   @id @default(cuid())
+  key          String   @unique
+  value        String
+  is_sensitive Boolean  @default(false)
+  label        String?
+  updated_at   DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// ReplyPlaybookReviewItem — unmatched inbound events queued for human review.
+// status: new | in_review | converted | ignored
+// ---------------------------------------------------------------------------
+
+model ReplyPlaybookReviewItem {
+  id                String   @id @default(cuid())
+  event_id          String   @unique
+  lead_id           String?
+  classification    String?
+  interest_level    String?
+  body_text         String?
+  match_score       Float?
+  match_reason      String?
+  status            String   @default("new")
+  converted_case_id String?
+  created_at        DateTime @default(now())
+  updated_at        DateTime @updatedAt
+
+  @@index([status])
+  @@index([classification])
+  @@index([created_at])
+}
+
+// ---------------------------------------------------------------------------
+// LeadConversation — Phase 8: conversation lifecycle state machine.
+// Tracks a post-reply conversation between the system and a lead.
+//
+// status: active | waiting_reply | followup_due | paused | exhausted | closed
+//   active         — inbound received, waiting for us to send our reply
+//   waiting_reply  — we sent a reply/followup, waiting for lead to respond
+//   followup_due   — follow-up draft has been created, pending approval/send
+//   paused         — OOO or soft_opportunity: next_action_at has a future date
+//   exhausted      — all follow-ups used, escalation sent to Elad
+//   closed         — conversation ended (not_interested, bounce, manual close)
+//
+// next_action_type: create_followup_draft | elad_reminder | ooo_review
+// ---------------------------------------------------------------------------
+
+model LeadConversation {
+  id                   String    @id @default(cuid())
+  lead_id              String
+  campaign_id          String?
+  status               String    @default("active")
+  last_outbound_at     DateTime?
+  last_inbound_at      DateTime?
+  awaiting_reply_since DateTime?
+  next_action_at       DateTime?
+  next_action_type     String?
+  followup_count       Int       @default(0)
+  max_followups        Int       @default(2)
+  escalation_sent_at   DateTime?
+  last_classification  String?
+  conversation_summary String?
+  created_at           DateTime  @default(now())
+  updated_at           DateTime  @updatedAt
+
+  lead              Lead              @relation(fields: [lead_id], references: [id])
+  campaign          Campaign?         @relation(fields: [campaign_id], references: [id])
+  followup_attempts FollowupAttempt[]
+  drafts            Draft[]           @relation("ConversationDrafts")
+  escalation_emails EscalationEmail[]
+
+  @@index([lead_id])
+  @@index([campaign_id])
+  @@index([status])
+  @@index([next_action_at])
+}
+
+// ---------------------------------------------------------------------------
+// FollowupAttempt — Phase 8: tracks each follow-up attempt for a conversation.
+// Unique constraint on (conversation_id, attempt_number) prevents duplicates.
+//
+// status: pending | draft_created | cancelled | completed | failed
+// ---------------------------------------------------------------------------
+
+model FollowupAttempt {
+  id              String    @id @default(cuid())
+  conversation_id String
+  attempt_number  Int
+  draft_id        String?   @unique
+  status          String    @default("pending")
+  scheduled_at    DateTime?
+  executed_at     DateTime?
+  cancelled_at    DateTime?
+  reason          String?
+  created_at      DateTime  @default(now())
+  updated_at      DateTime  @updatedAt
+
+  conversation LeadConversation @relation(fields: [conversation_id], references: [id])
+  draft        Draft?           @relation("AttemptDraft", fields: [draft_id], references: [id])
+
+  @@unique([conversation_id, attempt_number])
+  @@index([conversation_id])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// EscalationEmail — Phase 8: tracks internal escalation emails sent to Elad.
+// Used to match Elad's reply back to the originating conversation.
+// ---------------------------------------------------------------------------
+
+model EscalationEmail {
+  id                      String    @id @default(cuid())
+  conversation_id         String
+  lead_id                 String
+  reason                  String
+  email_subject           String?
+  email_body              String?
+  provider_message_id     String?
+  outlook_conversation_id String?
+  reply_received_at       DateTime?
+  reply_event_id          String?
+  reply_body              String?
+  decision_taken          String?
+  created_at              DateTime  @default(now())
+  updated_at              DateTime  @updatedAt
+
+  conversation LeadConversation @relation(fields: [conversation_id], references: [id])
+  lead         Lead             @relation(fields: [lead_id], references: [id])
+
+  @@index([conversation_id])
+  @@index([lead_id])
+  @@index([outlook_conversation_id])
+  @@index([provider_message_id])
+}
+
+// ---------------------------------------------------------------------------
+// ReplyPlaybookCase — approved reply scenarios that guide future AI responses.
+// status: draft | approved | archived
+// source: manual (UI-created) — extensible for future AI-suggested cases
+// ---------------------------------------------------------------------------
+
+model ReplyPlaybookCase {
+  id               String    @id @default(cuid())
+  title            String
+  classification   String
+  interest_level   String?   // null = wildcard; set = exact match filter during Phase 2 matching
+  scenario_summary String
+  inbound_example  String?
+  guidance         String
+  reply_example    String?   // Optional example of an ideal reply; injected into LLM prompt as a reference
+  tone             String?
+  intent           String?
+  must_include     String?
+  must_avoid       String?
+  source           String    @default("manual")
+  status           String    @default("draft")
+  approved_by      String?
+  approved_at      DateTime?
+  created_at       DateTime  @default(now())
+  updated_at       DateTime  @updatedAt
+
+  drafts Draft[]
+
+  @@index([status])
+  @@index([classification, status])
+}
